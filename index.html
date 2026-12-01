@@ -280,15 +280,21 @@
     handleCode(String(raw).trim());
   }
 
-  // ---------- Open Food Facts lookup ----------
-  const FIELDS = "code,product_name,product_name_zh,product_name_zh-TW,product_name_zh_TW,product_name_zh-Hant,generic_name_zh,brands,categories_tags,quantity";
+  // ---------- Barcode lookup ----------
+  // 1) our Worker (your saved names -> Open Food Facts family -> UPCitemdb)  2) names saved on this phone  3) Open Food Facts directly
+  const API = "https://fridge-scan-add.chiahsinchang.workers.dev";
+  const LS_CODES = "fridgeScan.codes";
+  const SOURCE_LABEL = { cache: "你之前登記過的", phone: "這支手機上次登記的", off: "Open Food Facts", opf: "Open Products Facts", obf: "Open Beauty Facts", opff: "Open Pet Food Facts", upcitemdb: "UPCitemdb" };
 
   function codeVariants(c) {
     const v = [c];
-    if (/^\d{12}$/.test(c)) v.push("0" + c);          // UPC-A -> EAN-13
-    if (/^0\d{12}$/.test(c)) v.push(c.slice(1));       // EAN-13 with leading 0 -> UPC-A
-    return v;
+    const add = (x) => { if (/^\d{8}$|^\d{12,14}$/.test(x) && v.indexOf(x) === -1) v.push(x); };
+    if (c.length === 12) add("0" + c);                                  // UPC-A -> EAN-13
+    if (c.length === 13 && c[0] === "0") add(c.slice(1));               // EAN-13 with leading 0 -> UPC-A
+    if (c.length === 14 && c[0] === "0") { add(c.slice(1)); if (c[1] === "0") add(c.slice(2)); }
+    return v.slice(0, 3);
   }
+  const gtin14 = (c) => ("00000000000000" + c).slice(-14);
 
   async function fetchJSON(url, ms) {
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms || 8000);
@@ -296,29 +302,56 @@
     finally { clearTimeout(t); }
   }
 
-  async function lookupOne(code) {
-    const q = encodeURIComponent(code);
-    const direct = "https://world.openfoodfacts.org/api/v2/product/" + q + ".json?lc=zh&fields=" + encodeURIComponent(FIELDS);
-    try { return await fetchJSON(direct); }
-    catch (e) { return await fetchJSON("/api/lookup?code=" + q); }   // fallback via own server
+  // Names saved on this phone: { gtin14: {name, category, location, unit, t} }
+  function readCodes() { try { return JSON.parse(localStorage.getItem(LS_CODES) || "{}") || {}; } catch (e) { return {}; } }
+  function phoneLookup(code) {
+    const e = readCodes()[gtin14(code)];
+    return e && e.name ? { product: { product_name: e.name }, source: "phone", saved: { category: e.category, location: e.location, unit: e.unit } } : null;
+  }
+  function rememberOnPhone(b) {
+    if (!/^\d{8}$|^\d{12,14}$/.test(b.barcode || "") || !b.name || b.name === "測試商品請忽略") return;
+    try {
+      const m = readCodes();
+      m[gtin14(b.barcode)] = { name: b.name, category: b.category, location: b.location, unit: b.unit, t: Date.now() };
+      const keys = Object.keys(m);
+      if (keys.length > 500) keys.sort((x, y) => (m[x].t || 0) - (m[y].t || 0)).slice(0, keys.length - 500).forEach((k) => delete m[k]);
+      localStorage.setItem(LS_CODES, JSON.stringify(m));
+    } catch (e) {}
   }
 
-  async function lookup(code) {
+  async function directOFF(code) {
     for (const c of codeVariants(code)) {
-      const j = await lookupOne(c);
-      if (j && j.status === 1 && j.product) return j.product;
+      const j = await fetchJSON("https://world.openfoodfacts.org/api/v2/product/" + encodeURIComponent(c) + ".json");
+      if (j && j.status === 1 && j.product) return { product: j.product, source: "off" };
     }
     return null;
   }
 
+  // Returns { product, source, saved? } or null (not found anywhere). Throws only if every route failed.
+  async function lookup(code) {
+    let w = null, workerFailed = false;
+    try {
+      const j = await fetchJSON(API + "/api/lookup?code=" + encodeURIComponent(code), 25000);
+      if (j && j.status === 1 && j.product) w = { product: j.product, source: j.source || "off", saved: j.saved };
+      else if (!j || j.status !== 0) workerFailed = true;
+    } catch (e) { workerFailed = true; }
+    if (w && w.source === "cache") return w;                 // your own saved name wins
+    const ph = phoneLookup(code);
+    if (ph) return ph;                                       // then this phone's own history
+    if (w) return w;
+    if (!workerFailed) return null;
+    return await directOFF(code);                            // Worker unreachable: ask Open Food Facts directly
+  }
+
   function hasCJK(s) { return /[\u3400-\u9fff]/.test(s || ""); }
   function pickName(p) {
-    const tw = [p["product_name_zh-TW"], p["product_name_zh_TW"], p["product_name_zh-Hant"]].find((s) => s && s.trim());
-    if (tw) return tw.trim();
-    if (p.product_name_zh && p.product_name_zh.trim()) return p.product_name_zh.trim();
-    if (p.product_name && p.product_name.trim()) return p.product_name.trim();
-    if (p.generic_name_zh && p.generic_name_zh.trim()) return p.generic_name_zh.trim();
-    return "";
+    const t = (k) => (typeof p[k] === "string" ? p[k].trim() : "");
+    for (const k of ["product_name_zh-TW", "product_name_zh_TW", "product_name_zh-Hant", "product_name_zh-HK", "product_name_zh"]) if (t(k)) return t(k);
+    if (t("product_name")) return t("product_name");
+    for (const k of ["generic_name_zh-TW", "generic_name_zh_TW", "generic_name_zh-Hant", "generic_name_zh"]) if (t(k)) return t(k);
+    const rest = (pre) => Object.keys(p).filter((k) => k.indexOf(pre) === 0 && t(k)).sort((a, b) => (/_en$/.test(a) ? -1 : /_en$/.test(b) ? 1 : a < b ? -1 : 1));
+    const k = rest("product_name_").concat(rest("generic_name"))[0];
+    return k ? t(k) : "";   // never falls back to brands
   }
 
   // Only clear, unambiguous OFF category tags. Order matters (dairy before beverages, beverages before fruits).
@@ -364,19 +397,30 @@
       return;
     }
     msg($("lookupMsg"), "查詢商品資料中…", "info");
-    let p = null, failed = false;
-    try { p = await lookup(code); } catch (e) { failed = true; }
+    let res = null, failed = false;
+    try { res = await lookup(code); } catch (e) { failed = true; }
     if ($("f-barcode").value !== code) return; // user moved on
     if (failed) { msg($("lookupMsg"), "查詢失敗（網路問題），請自己填名稱。", "err"); $("f-name").focus(); return; }
-    if (!p) { msg($("lookupMsg"), "資料庫裡沒有這個條碼，請自己填名稱。", "info"); $("f-name").focus(); return; }
+    if (!res) { msg($("lookupMsg"), "資料庫裡沒有這個條碼，請自己填名稱。", "info"); $("f-name").focus(); return; }
+    const p = res.product, sv = res.saved || null;
     const name = pickName(p);
     if (!$("f-name").value) $("f-name").value = name;
     const extra = [p.brands && ("品牌：" + p.brands), p.quantity && ("容量：" + p.quantity)].filter(Boolean).join("　");
     if (extra) { $("brandHint").textContent = extra; show($("brandHint"), true); }
-    const g = guessCategory(p.categories_tags);
-    if (g) { state.category = g; renderCats(); $("catHint").textContent = "依商品資料建議為「" + g + "」，可以改。"; show($("catHint"), true); }
-    if (name) msg($("lookupMsg"), hasCJK(name) ? "找到商品，請確認名稱。" : "找到商品，但只有外文名稱，可以改成中文。", "ok");
-    else { msg($("lookupMsg"), "找到條碼但沒有商品名稱，請自己填。", "info"); $("f-name").focus(); }
+    if (sv) {
+      if (CATS.includes(sv.category)) state.category = sv.category;
+      if (LOCS.includes(sv.location)) state.location = sv.location;
+      if (UNITS.includes(sv.unit)) $("f-unit").value = sv.unit;
+      renderCats(); renderLocs();
+    } else {
+      const g = guessCategory(p.categories_tags);
+      if (g) { state.category = g; renderCats(); $("catHint").textContent = "依商品資料建議為「" + g + "」，可以改。"; show($("catHint"), true); }
+    }
+    const src = "（來源：" + (SOURCE_LABEL[res.source] || res.source || "資料庫") + "）";
+    if (name) {
+      if (res.source === "cache" || res.source === "phone") msg($("lookupMsg"), "找到你之前登記過的商品" + src + "，請確認名稱。", "ok");
+      else msg($("lookupMsg"), hasCJK(name) ? "找到商品" + src + "，請確認名稱。" : "找到商品" + src + "，但只有外文名稱，可以改成中文。", "ok");
+    } else { msg($("lookupMsg"), "找到條碼但沒有商品名稱" + src + "，請自己填。", "info"); $("f-name").focus(); }
   }
 
   function backToScan() { show($("formCard"), false); show($("scanCard"), true); $("manualCode").value = ""; window.scrollTo(0, 0); }
@@ -404,6 +448,7 @@
       if (!r.ok) throw new Error((j && j.error) || ("HTTP " + r.status));
       last = { category: body.category, location: body.location, unit: body.unit };
       try { localStorage.setItem(LS_KEY, JSON.stringify(last)); } catch (e) {}
+      rememberOnPhone(body);
       addHistory(body);
       msg($("saveMsg"), "已登記：" + name, "ok");
       setTimeout(() => { backToScan(); msg($("scanMsg"), "已登記「" + name + "」，可以繼續掃下一個。", "ok"); }, 900);
