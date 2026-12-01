@@ -393,7 +393,7 @@
     };
     $("btnSave").disabled = true; msg($("saveMsg"), "儲存中…", "info");
     try {
-      const r = await fetch("/api/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const r = await fetch("https://fridge-scan-add.chiahsinchang.workers.dev/api/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const ctype = r.headers.get("content-type") || "";
       let j = null;
       if (ctype.indexOf("json") !== -1) { try { j = await r.json(); } catch (e) {} }
